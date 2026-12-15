@@ -76,7 +76,9 @@ def test_end_to_end_writes_report_and_summary(
         (4, 8),
         (4, 16),
     ]
-    assert rows[1]["prefix_hit_tokens"] == 12
+    # Only sess-r2 reuses a prefix within its model. Qwen's sess-r3 shares
+    # token ids with the Llama requests but cannot reuse their KV cache.
+    assert rows[1]["prefix_hit_tokens"] == 8
 
     page = html.read_text()
     assert '"4:16"' in page and '"4:8"' in page

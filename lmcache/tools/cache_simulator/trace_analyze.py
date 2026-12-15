@@ -24,7 +24,7 @@ no KV shape.
 """
 
 # Standard
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -71,7 +71,8 @@ class TraceRecord:
             and the engine looks a request up again after preemption, so
             that format needs it; a producer that records each request once
             can use any unique value.
-        model: Model name, only for the ``--model`` filter; may be empty.
+        model: Model name, scoping cache identity and the ``--model`` filter;
+            may be empty.
     """
 
     timestamp_ns: int
@@ -448,6 +449,9 @@ def replay(
     matcher. The request's retained suffix is registered after all insertions
     so chunks evicted and reinserted within the request remain matchable,
     while chunks outside the final cache cannot match later probes.
+    Model names scope prefix and fragment reuse, while every model competes
+    for the same cache capacity. A model's matcher is released when its last
+    resident chunk is evicted.
 
     Args:
         records: Requests in replay order.
@@ -461,7 +465,10 @@ def replay(
     """
     capacity_chunks = capacity_tokens // chunk_size
     cache = LRUCacheFast(capacity_chunks)
-    matcher = BlendTokenRangeMatcher(chunk_size) if capacity_chunks else None
+    matchers: defaultdict[str, BlendTokenRangeMatcher] = defaultdict(
+        lambda: BlendTokenRangeMatcher(chunk_size)
+    )
+    resident_chunks: Counter[str] = Counter()
 
     total_tokens = 0
     prefix_total = 0
@@ -472,13 +479,14 @@ def replay(
     for record, chunk_hashes in zip(records, hashes, strict=True):
         hit_prefix = 0
         for h in chunk_hashes:
-            if not cache.contains(h):
+            if not cache.contains((record.model, h)):
                 break
             hit_prefix += 1
         prefix_tokens = hit_prefix * chunk_size
 
         non_prefix_tokens = 0
-        if matcher is not None and chunk_hashes:
+        if capacity_chunks and chunk_hashes:
+            matcher = matchers[record.model]
             segments = select_non_prefix_segments(
                 matcher.match_sub_sequence(record.input_ids), prefix_tokens
             )
@@ -487,12 +495,19 @@ def replay(
             non_prefix_tokens = sum(s.cur_ed - s.cur_st for s in segments)
 
             for i, h in enumerate(chunk_hashes):
-                if i < hit_prefix:
-                    cache.access(h)
+                key = (record.model, h)
+                if i < hit_prefix or cache.contains(key):
+                    cache.access(key)
                     continue
-                evicted = cache.insert(h)
+                resident_chunks[record.model] += 1
+                evicted = cache.insert(key)
                 if evicted is not None:
-                    matcher.remove_chunks([evicted])
+                    evicted_model, evicted_hash = evicted
+                    matchers[evicted_model].remove_chunks([evicted_hash])
+                    resident_chunks[evicted_model] -= 1
+                    if not resident_chunks[evicted_model]:
+                        del matchers[evicted_model]
+                        del resident_chunks[evicted_model]
 
             # Chained hashes are distinct within a request, so touching or
             # inserting each once in order retains its capacity-sized suffix.

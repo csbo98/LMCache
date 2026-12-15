@@ -258,6 +258,53 @@ class TestBlendReplay:
         ]
 
 
+class TestMultiModelReplay:
+    def test_prefix_hits_require_the_same_model(self) -> None:
+        records = [
+            TraceRecord(1, "a", [1, 2, 3, 4], "a1"),
+            TraceRecord(2, "b", [1, 2, 3, 4], "b1"),
+            TraceRecord(3, "a", [1, 2, 3, 4], "a2"),
+        ]
+
+        (result,) = analyze(records, [4], [8])
+
+        assert result.per_request_prefix_hit_tokens == [0, 0, 4]
+        assert result.eviction_count == 0
+
+    def test_blend_hits_require_the_same_model(self) -> None:
+        records = [
+            TraceRecord(1, "a", [1, 2, 3, 4], "a1"),
+            TraceRecord(2, "b", [9, 1, 2, 3, 4], "b1"),
+            TraceRecord(3, "a", [9, 1, 2, 3, 4], "a2"),
+        ]
+
+        (result,) = analyze(records, [4], [16])
+
+        assert result.per_request_prefix_hit_tokens == [0, 0, 0]
+        assert result.per_request_non_prefix_hit_tokens == [0, 0, 4]
+
+    @pytest.mark.parametrize(
+        ("capacity", "expected_hit_tokens", "evictions"),
+        [(4, 0, 3), (8, 4, 2)],
+    )
+    def test_models_share_capacity(
+        self, capacity: int, expected_hit_tokens: int, evictions: int
+    ) -> None:
+        # With one slot, B evicts A's last chunk. With two slots, A can
+        # still match its own [5..8] even after B stores the same tokens.
+        records = [
+            TraceRecord(1, "a", list(range(1, 9)), "a1"),
+            TraceRecord(2, "b", [5, 6, 7, 8], "b1"),
+            TraceRecord(3, "a", [9, 5, 6, 7, 8], "a2"),
+        ]
+
+        (result,) = analyze(records, [4], [capacity])
+
+        assert result.per_request_prefix_hit_tokens == [0, 0, 0]
+        assert result.per_request_non_prefix_hit_tokens == [0, 0, expected_hit_tokens]
+        assert result.eviction_count == evictions
+
+
 # ---------------------------------------------------------------------------
 # Report and helpers
 # ---------------------------------------------------------------------------

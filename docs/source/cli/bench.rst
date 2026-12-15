@@ -2626,7 +2626,9 @@ only this from each request, in order of importance:
   request, and the engine looks a request up again after preemption, so
   that format needs it. A producer that records each request once can use
   any unique value.
-* **a model name**, only for ``--model``; it may be empty.
+* **a model name**, used to distinguish cached entries and to filter
+  requests with ``--model``. Requests with an empty model name are treated
+  as belonging to the same model.
 
 How those are packaged is the producer's choice: OTLP spans, OTLP logs or
 flat JSON lines all work, as long as the file is one JSON value per
@@ -2712,8 +2714,10 @@ What it does
 ~~~~~~~~~~~~
 
 Requests are sorted by timestamp and replayed, for every ``(chunk size,
-capacity)`` pair in the grid, through one LRU cache keyed by chained chunk
-hashes (the trailing partial chunk is never cached):
+capacity)`` pair in the grid, through one LRU cache keyed by model name
+and chained chunk hash. All models share the token budget, but prefix
+and non-prefix hits require the same model name. The trailing partial
+chunk is never cached.
 
 * **Prefix hit tokens** -- the leading run of chunks already in the cache,
   as the prefix lookup counts them. Hits are touched, every chunk of the
