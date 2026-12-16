@@ -3,6 +3,7 @@
 
 # Standard
 from pathlib import Path
+from unittest.mock import patch
 import json
 import struct
 
@@ -10,6 +11,7 @@ import struct
 import pytest
 
 # First Party
+from lmcache.tools.cache_simulator import trace_analyze
 from lmcache.tools.cache_simulator.trace_analyze import (
     TraceRecord,
     analyze,
@@ -259,6 +261,33 @@ class TestBlendReplay:
 
 
 class TestMultiModelReplay:
+    @pytest.mark.parametrize("slots", [1, 2])
+    def test_reuse_empty_matchers(self, slots: int) -> None:
+        """Reclaim empty tables without carrying matches across models."""
+        # With one slot, b1 can reuse the tables released by evicting a1.
+        # With two, b2 evicts a1 while b is still resident. Only a2 needs
+        # the released tables, one request later.
+        records = [
+            TraceRecord(1, "", [1, 2, 3, 4], "a1"),
+            TraceRecord(2, "b", [5, 6, 7, 8], "b1"),
+            TraceRecord(3, "b", [9, 1, 2, 3, 4], "b2"),
+            TraceRecord(4, "", [1, 2, 3, 4], "a2"),
+            TraceRecord(5, "", [1, 2, 3, 4], "a3"),
+            TraceRecord(6, "", [9, 1, 2, 3, 4], "a4"),
+        ]
+
+        with patch.object(
+            trace_analyze,
+            "BlendTokenRangeMatcher",
+            wraps=trace_analyze.BlendTokenRangeMatcher,
+        ) as allocate:
+            (result,) = analyze(records, [4], [4 * slots])
+
+        assert result.per_request_prefix_hit_tokens == [0, 0, 0, 0, 4, 0]
+        assert result.per_request_non_prefix_hit_tokens == [0, 0, 0, 0, 0, 4]
+        assert result.eviction_count == 5 - slots
+        assert allocate.call_count == slots
+
     def test_prefix_hits_require_the_same_model(self) -> None:
         records = [
             TraceRecord(1, "a", [1, 2, 3, 4], "a1"),

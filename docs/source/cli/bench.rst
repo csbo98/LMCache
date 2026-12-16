@@ -2624,8 +2624,8 @@ only this from each request, in order of importance:
 * **a request id**, to collapse a request that was recorded more than
   once. The LMCache server emits one span per lookup rather than per
   request, and the engine looks a request up again after preemption, so
-  that format needs it. A producer that records each request once can use
-  any unique value.
+  that format needs it. Use a unique id for each distinct request across
+  all models and input files. Only the earliest record for each id is kept.
 * **a model name**, used to distinguish cached entries and to filter
   requests with ``--model``. Requests with an empty model name are treated
   as belonging to the same model.
@@ -2734,6 +2734,10 @@ chunk is never cached.
 Capacity is a token budget, since the trace carries no KV shape. Only whole
 chunks fit. A budget smaller than one chunk yields zero prefix and non-prefix
 hits.
+
+Each model with cached chunks uses about 16 MiB of fixed fingerprint
+tables in addition to its per-chunk metadata. The analyzer keeps at most
+one extra set of empty tables for reuse when models alternate.
 
 
 Quick start

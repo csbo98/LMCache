@@ -14,9 +14,8 @@ This module replays such a trace through a simulated cache for a grid of
 * **prefix hit tokens** -- the leading run of chained chunk hashes present
   in an LRU cache, exactly as the prefix lookup counts them;
 * **non-prefix hit tokens** -- tokens outside that prefix that CacheBlend
-  would retrieve: the real :class:`BlendTokenRangeMatcher` is probed with
-  every lookup and its matches are reconciled the way the blend lookup
-  does (prefix coverage first, then non-overlapping segments outside it).
+  would retrieve. The analyzer selects non-overlapping matches outside
+  the prefix from the model's :class:`BlendTokenRangeMatcher`.
 
 Only matched tokens are reported; what CacheBlend recomputes on top of a
 match is not modelled. Capacity is a token budget, since the trace carries
@@ -24,7 +23,7 @@ no KV shape.
 """
 
 # Standard
-from collections import Counter, defaultdict
+from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -91,8 +90,7 @@ class ReplayResult:
     Attributes:
         chunk_size: Tokens per cached chunk.
         capacity_tokens: Cache capacity in tokens.
-        capacity_chunks: Cache capacity in chunks (``capacity_tokens //
-            chunk_size``, at least one).
+        capacity_chunks: Whole chunks that fit in the token budget, possibly zero.
         total_requests: Requests replayed.
         total_tokens: Sum of request lengths.
         prefix_hit_tokens: Tokens covered by the leading run of cached
@@ -442,16 +440,16 @@ def replay(
     """Replay a trace through one LRU cache plus the CacheBlend matcher.
 
     For each request, in order: the leading run of cached chunk hashes is
-    the prefix hit; the matcher is probed with the full prompt and its
-    matches are reconciled with :func:`select_non_prefix_segments`; the
-    request's chunks are then inserted in the LRU (prefix hits are touched,
-    not re-inserted), and every chunk the LRU evicts is removed from the
+    the prefix hit. If a full chunk remains outside the prefix, probe the
+    model's matcher with the full prompt and reconcile its matches with
+    :func:`select_non_prefix_segments`. Update the LRU in request order,
+    touching prefix hits and removing evicted chunks from their model's
     matcher. The request's retained suffix is registered after all insertions
     so chunks evicted and reinserted within the request remain matchable,
     while chunks outside the final cache cannot match later probes.
     Model names scope prefix and fragment reuse, while every model competes
-    for the same cache capacity. A model's matcher is released when its last
-    resident chunk is evicted.
+    for the same cache capacity. Keep at most one empty matcher for reuse
+    when a model enters the cache.
 
     Args:
         records: Requests in replay order.
@@ -465,9 +463,8 @@ def replay(
     """
     capacity_chunks = capacity_tokens // chunk_size
     cache = LRUCacheFast(capacity_chunks)
-    matchers: defaultdict[str, BlendTokenRangeMatcher] = defaultdict(
-        lambda: BlendTokenRangeMatcher(chunk_size)
-    )
+    matchers: dict[str, BlendTokenRangeMatcher] = {}
+    spare: BlendTokenRangeMatcher | None = None
     resident_chunks: Counter[str] = Counter()
 
     total_tokens = 0
@@ -486,13 +483,12 @@ def replay(
 
         non_prefix_tokens = 0
         if capacity_chunks and chunk_hashes:
-            matcher = matchers[record.model]
-            segments = select_non_prefix_segments(
-                matcher.match_sub_sequence(record.input_ids), prefix_tokens
-            )
-            # Segments are non-overlapping, so their lengths sum to the
-            # token coverage.
-            non_prefix_tokens = sum(s.cur_ed - s.cur_st for s in segments)
+            matcher = matchers.get(record.model)
+            if matcher is not None and hit_prefix < len(chunk_hashes):
+                segments = select_non_prefix_segments(
+                    matcher.match_sub_sequence(record.input_ids), prefix_tokens
+                )
+                non_prefix_tokens = sum(s.cur_ed - s.cur_st for s in segments)
 
             for i, h in enumerate(chunk_hashes):
                 key = (record.model, h)
@@ -503,10 +499,14 @@ def replay(
                 evicted = cache.insert(key)
                 if evicted is not None:
                     evicted_model, evicted_hash = evicted
-                    matchers[evicted_model].remove_chunks([evicted_hash])
+                    # A cold, oversized request can evict its own unindexed chunks.
+                    if evicted_model in matchers:
+                        matchers[evicted_model].remove_chunks([evicted_hash])
                     resident_chunks[evicted_model] -= 1
                     if not resident_chunks[evicted_model]:
-                        del matchers[evicted_model]
+                        # Another model may need the empty tables on this
+                        # request or a later one. Keep only the latest pair.
+                        spare = matchers.pop(evicted_model)
                         del resident_chunks[evicted_model]
 
             # Chained hashes are distinct within a request, so touching or
@@ -514,6 +514,12 @@ def replay(
             # Register after eviction so a reinserted chunk keeps its fingerprint.
             retained_start = max(0, len(chunk_hashes) - capacity_chunks)
             token_offset = retained_start * chunk_size
+            if matcher is None:
+                if spare is None:
+                    matcher = BlendTokenRangeMatcher(chunk_size)
+                else:
+                    matcher, spare = spare, None
+                matchers[record.model] = matcher
             matcher.on_new_token_hashes(
                 record.input_ids[token_offset:],
                 chunk_hashes[retained_start:],
